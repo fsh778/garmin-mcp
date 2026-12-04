@@ -5,11 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "garmin-mcp"
 version = "0.1.0"
-description = "A small, read-only, local MCP server for the Garmin Connect Personal API. No third-party dependencies."
+description = "A small, read-only, local MCP server for the Garmin Connect Personal API."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.9"
-dependencies = []
+requires-python = ">=3.10"
+dependencies = [
+    "mcp[cli]>=1.2.0",
+    "garminconnect>=0.2.25",
+    "garth>=0.5.0",
+    "python-dotenv>=1.0.0",
+]
 
 [project.scripts]
 garmin-mcp = "garmin_mcp.__main__:main"

@@ -4,8 +4,8 @@ A small, **read-only**, **local** MCP server that lets Claude read your own Garm
 Connect data through Garmin's official
 [Personal API](https://developer.garmin.com/gc-developer-program/personal/personal-api).
 
-- **No third-party dependencies.** Python 3.9+ standard library only (the `python3`
-  that ships with macOS works). Nothing to `pip install`, nothing to trust but Python.
+- **Isolated install.** Python 3.10+, with the dependencies in `requirements.txt`
+  installed in a project-local virtual environment (`.venv`), never system-wide.
 - **Runs only on your laptop**, started by the Claude desktop app over stdio. No
   network port, no cloud, no data stored on disk.
 - **About 600 lines** you can read in one sitting.
@@ -27,39 +27,48 @@ Date ranges default to the last 7 days and are capped at 31 days per call.
 
 ## Setup
 
-1. **Create a key.** In Garmin Connect on the web: Account Settings → Personal API Key →
+1. **Create the virtual environment and install the requirements** (from this folder):
+   ```sh
+   python3 -m venv .venv
+   source .venv/bin/activate
+   pip install --upgrade pip
+   pip install -r requirements.txt
+   ```
+   `.venv/` is git-ignored. Run `deactivate` to leave the environment; Claude Desktop
+   uses the venv's Python directly, so it doesn't need to be activated for that.
+2. **Create a key.** In Garmin Connect on the web: Account Settings → Personal API Key →
    Create Key. Pick an expiry (max 1 year). Garmin shows it once.
-2. **Save it privately** (the server refuses a key file other users can read):
+3. **Save it privately** (the server refuses a key file other users can read):
    ```sh
    mkdir -p ~/.config/garmin
    pbpaste > ~/.config/garmin/connect-personal-api-key   # after copying the key
    chmod 600 ~/.config/garmin/connect-personal-api-key
    ```
-3. **Add it to Claude Desktop:** Settings → Developer → Edit Config, and add (use the real
-   path to this folder):
+4. **Add it to Claude Desktop:** Settings → Developer → Edit Config, and add (use the real
+   path to this folder, and the venv's Python):
    ```json
    {
      "mcpServers": {
        "garmin": {
-         "command": "/usr/bin/python3",
+         "command": "/Users/YOU/path/to/garmin-mcp/.venv/bin/python",
          "args": ["-I", "/Users/YOU/path/to/garmin-mcp/run_server.py"]
        }
      }
    }
    ```
-4. Quit Claude Desktop fully and reopen it. Ask: *"Show my last 5 Garmin activities."*
+5. Quit Claude Desktop fully and reopen it. Ask: *"Show my last 5 Garmin activities."*
 
 Check it works without Claude:
 ```sh
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_activities","arguments":{"limit":3}}}' \
-  | python3 -I run_server.py
+  | .venv/bin/python -I run_server.py
 ```
 
 ## Security
 
 | Risk | How it's handled |
 |---|---|
-| Supply-chain attacks | Zero dependencies; `-I` stops Python loading anything from `PYTHONPATH` or user site-packages. |
+| Supply-chain attacks | Dependencies are listed in `requirements.txt` with minimum versions and installed only into `.venv`; review them before upgrading. `-I` stops Python loading anything from `PYTHONPATH` or user site-packages. |
 | Key leaking | Read from a `chmod 600` file only when a token is needed; never stored, logged or returned. Keep it out of the Claude config file. |
 | Token leaking | 24 h access token kept in memory only; never logged, never in error messages. |
 | Data sent elsewhere | One hard-coded host (`personal.connectapi.garmin.com`), HTTPS with certificate checks, redirects refused. No setting can point it at another host. |
@@ -89,8 +98,12 @@ up the change.
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests   # no network needed
+source .venv/bin/activate
+python -m unittest discover -s tests   # no network needed
 ```
+
+To add or change a dependency, edit `requirements.txt` and re-run
+`pip install -r requirements.txt` inside the venv.
 
 Layout: `garmin.py` (auth + HTTP), `registry.py` (tool decorator, validation),
 `tools.py` (the tools), `server.py` (MCP JSON-RPC over stdio).
