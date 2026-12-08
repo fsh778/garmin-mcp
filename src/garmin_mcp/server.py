@@ -19,9 +19,11 @@ MAX_LINE_BYTES = 1024 * 1024
 MAX_RESULT_CHARS = 200_000
 
 INSTRUCTIONS = (
-    "Read-only access to the user's own Garmin Connect data (activities, HRV, sleep, "
-    "Body Battery, daily summaries, heart rate zones, VO2 max). Date ranges are limited "
-    "to 31 days per call; start with list_activities and the recovery tools."
+    "Read-only access to the user's own Garmin Connect data (activities, per-activity "
+    "heart rate/power/pace over time, HRV, sleep, Body Battery, daily summaries, heart "
+    "rate zones, VO2 max). Date ranges are limited to 31 days per call; start with "
+    "list_activities and the recovery tools, and use get_activity_timeseries to look "
+    "inside one activity."
 )
 
 _LOG = logging.getLogger(__name__)

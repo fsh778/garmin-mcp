@@ -8,7 +8,7 @@ Connect data through Garmin's official
   installed in a project-local virtual environment (`.venv`), never system-wide.
 - **Runs only on your laptop**, started by the Claude desktop app over stdio. No
   network port, no cloud, no data stored on disk.
-- **About 600 lines** you can read in one sitting.
+- **About 1,000 lines** you can read in one sitting.
 
 ## Tools
 
@@ -16,6 +16,7 @@ Connect data through Garmin's official
 |---|---|
 | `list_activities` | Recent activities as short summaries (type, duration, distance, HR, training effect/load) |
 | `get_activity` | Full details of one activity |
+| `get_activity_timeseries` | HR, power, pace, speed, cadence, elevation, distance over time for one activity (resampled to ≤ `max_points` rows, zoomable with `start_s`/`end_s`), plus peak power / best pace, normalized power, aerobic decoupling and HR drift computed from the full-resolution data |
 | `get_hrv` | Nightly HRV summaries and status |
 | `get_sleep` | Sleep duration, stages, score |
 | `get_body_battery` | Daily Body Battery |
@@ -106,6 +107,7 @@ To add or change a dependency, edit `requirements.txt` and re-run
 `pip install -r requirements.txt` inside the venv.
 
 Layout: `garmin.py` (auth + HTTP), `registry.py` (tool decorator, validation),
-`tools.py` (the tools), `server.py` (MCP JSON-RPC over stdio).
+`tools.py` (the tools), `series.py` (time-series resampling and analysis),
+`server.py` (MCP JSON-RPC over stdio).
 
 Not affiliated with Garmin. Use under Garmin's Personal API terms.

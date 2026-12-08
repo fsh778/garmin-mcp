@@ -9,9 +9,12 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
+from . import series
+from .garmin import GarminError
 from .registry import Param, ToolInputError, tool
 
 MAX_RANGE_DAYS = 31
+MAX_CHART_SIZE = 20_000  # samples Garmin may return per activity (5.5 h at 1 per second)
 
 
 # -- shared parameters and helpers --------------------------------------------
@@ -110,12 +113,73 @@ def list_activities(garmin, start_date, end_date, limit, activity_type):
 
 
 @tool(
-    "Full details of one activity (laps, splits, heart rate zones, power, ...). "
-    "Get the id from list_activities.",
+    "Full details of one activity (totals, averages, heart rate zones, power, ...). "
+    "Get the id from list_activities. For heart rate, power, pace etc. over time use "
+    "get_activity_timeseries.",
     params={"activity_id": Param("string", "Activity id", required=True, pattern=r"[0-9]{1,20}")},
 )
 def get_activity(garmin, activity_id):
     return compact(garmin.get(f"/activity-service/activity/{activity_id}"))
+
+
+_METRIC_NAMES = "|".join(series.METRICS)
+
+
+def _check_window(args: dict) -> None:
+    start, end = args.get("start_s"), args.get("end_s")
+    if start is not None and end is not None and start >= end:
+        raise ToolInputError("start_s must be less than end_s.")
+
+
+@tool(
+    "Heart rate, power, pace, speed, cadence, elevation and distance over time for one "
+    "activity, averaged into equal time steps (columns + rows, t_s = seconds of timer time "
+    "since the start). Also returns a summary computed from the full-resolution data: "
+    "averages, peak power and best pace over 5s/1m/5m/20m, normalized power, aerobic "
+    "decoupling and HR drift. Use start_s/end_s to zoom into an interval at finer resolution.",
+    params={
+        "activity_id": Param("string", "Activity id from list_activities", required=True,
+                             pattern=r"[0-9]{1,20}"),
+        "metrics": Param("string", f"Comma-separated, any of: {', '.join(series.METRICS)}",
+                         default="hr,power,pace",
+                         pattern=rf"(?:{_METRIC_NAMES})(?:,(?:{_METRIC_NAMES}))*"),
+        "max_points": Param("integer", "Most rows to return; the time step is chosen to fit",
+                            default=300, minimum=20, maximum=2000),
+        "start_s": Param("integer", "Only from this many seconds after the start", minimum=0),
+        "end_s": Param("integer", "Only up to this many seconds after the start", minimum=1),
+    },
+    validate=_check_window,
+)
+def get_activity_timeseries(garmin, activity_id, metrics, max_points, start_s, end_s):
+    raw = garmin.get(f"/activity-service/activity/{activity_id}/details",
+                     {"maxChartSize": MAX_CHART_SIZE, "maxPolylineSize": 0})
+    try:
+        samples = series.parse_details(raw)
+    except series.SeriesError as error:
+        raise GarminError(f"Garmin has no time series for activity {activity_id} ({error}).") from None
+    samples = series.window(samples, start_s, end_s)
+    if not samples["t_s"]:
+        raise ToolInputError("No samples in that time window.")
+    missing = series.missing_share(samples)
+    grid = series.derive(series.to_grid(samples))
+
+    wanted = list(dict.fromkeys(metrics.split(",")))
+    columns = [series.METRICS[m] for m in wanted if series.METRICS[m] in grid]
+    unavailable = [m for m in wanted if series.METRICS[m] not in grid]
+    step = series.nice_step(len(grid["t_s"]), max_points)
+    out = {
+        "activity_id": activity_id,
+        "step_s": step,
+        "columns": ["t_s"] + columns,
+        "rows": series.resample(grid, columns, step),
+        "summary": series.analyse(grid),
+    }
+    if unavailable:
+        out["unavailable"] = unavailable
+    gaps = {k: v for k, v in missing.items() if v > 0.02}
+    if gaps:
+        out["missing_share"] = gaps
+    return out
 
 
 # -- recovery -----------------------------------------------------------------

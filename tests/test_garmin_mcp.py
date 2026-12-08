@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from garmin_mcp import garmin as g  # noqa: E402
+from garmin_mcp import series  # noqa: E402
 from garmin_mcp.registry import TOOLS  # noqa: E402
 from garmin_mcp.server import handle, serve  # noqa: E402
 
@@ -219,6 +220,149 @@ class ServerTests(unittest.TestCase):
         self.assertEqual([r.get("id") for r in replies], [1, None, 2])
         self.assertEqual(replies[1]["error"]["code"], -32700)
         self.assertEqual(replies[2]["error"]["code"], -32601)
+
+
+# Metric layout as returned by the Personal API for a real run (values here are synthetic).
+RUN_KEYS = ["directHeartRate", "directLongitude", "directAirTemperature", "directTimestamp",
+            "sumElapsedDuration", "directSpeed", "sumMovingDuration", "sumDistance",
+            "directRunCadence", "directElevation", "directDoubleCadence",
+            "directFractionalCadence", "directLatitude", "sumDuration", "directVerticalSpeed",
+            "directPerformanceCondition"]
+
+
+def make_details(times, hr=None, speed=None, power=None, keys=RUN_KEYS):
+    """Build a /details-shaped response; missing per-sample values are None."""
+    keys = list(keys) + (["directPower"] if power is not None and "directPower" not in keys else [])
+    idx = {k: i for i, k in enumerate(keys)}
+    rows = []
+    for n, t in enumerate(times):
+        m = [None] * len(keys)
+        m[idx["sumDuration"]] = t
+        m[idx["directTimestamp"]] = 1.7e12 + t * 1000
+        if hr is not None:
+            m[idx["directHeartRate"]] = hr[n]
+        if speed is not None and "directSpeed" in idx:
+            m[idx["directSpeed"]] = speed[n]
+            m[idx["sumDistance"]] = sum(speed[:n])
+        if "directRunCadence" in idx:
+            m[idx["directRunCadence"]] = 80.0
+            m[idx["directDoubleCadence"]] = 160.0
+        if power is not None:
+            m[idx["directPower"]] = power[n]
+        rows.append({"metrics": m})
+    return {"activityId": 1, "measurementCount": len(keys), "metricsCount": len(rows),
+            "metricDescriptors": [{"metricsIndex": i, "key": k, "unit": {"key": "x"}}
+                                  for k, i in idx.items()],
+            "activityDetailMetrics": rows, "detailsAvailable": True}
+
+
+class SeriesTests(unittest.TestCase):
+    def test_parse_uses_descriptors_and_cleans(self):
+        raw = make_details([2.0, 0.0, 1.0], hr=[0, 100, 110], speed=[2.0, 2.0, 2.0])
+        s = series.parse_details(raw)
+        self.assertEqual(s["t_s"], [0.0, 1.0, 2.0])          # sorted by time
+        self.assertEqual(s["hr"], [100.0, 110.0, None])      # 0 bpm -> missing
+        self.assertEqual(s["cadence"], [160.0] * 3)          # steps/min, not per leg
+        self.assertNotIn("directLatitude", s)
+        with self.assertRaises(series.SeriesError):
+            series.parse_details({"metricDescriptors": []})
+
+    def test_grid_holds_values_and_marks_long_gaps(self):
+        s = {"t_s": [0.0, 3.0, 30.0], "hr": [100.0, 120.0, 130.0]}
+        grid = series.to_grid(s)
+        self.assertEqual(len(grid["t_s"]), 31)
+        self.assertEqual(grid["hr"][:4], [100.0, 100.0, 100.0, 120.0])
+        self.assertEqual(grid["hr"][12], 120.0)               # held for MAX_HOLD_S
+        self.assertIsNone(grid["hr"][13])                     # gap too long
+        self.assertEqual(grid["hr"][30], 130.0)
+
+    def test_resample_means_none_and_pace(self):
+        grid = series.derive({"t_s": [0.0, 1.0, 2.0, 3.0], "hr": [100.0, None, 110.0, None],
+                              "speed_mps": [2.0, 4.0, None, None]})
+        rows = series.resample(grid, ["hr", "pace_s_per_km"], 2)
+        self.assertEqual(rows, [[0, 100, 333], [2, 110, None]])   # pace from mean speed 3 m/s
+        self.assertEqual(series.nice_step(3600, 300), 15)
+        self.assertEqual(series.nice_step(100, 300), 1)
+
+    def test_window(self):
+        s = {"t_s": [0.0, 10.0, 20.0, 30.0], "hr": [1.0, 2.0, 3.0, 4.0]}
+        self.assertEqual(series.window(s, 10, 30), {"t_s": [10.0, 20.0], "hr": [2.0, 3.0]})
+
+    def test_peaks_and_normalized_power(self):
+        power = [100.0] * 1800
+        self.assertEqual(series.peaks(power), {"5s": 100, "1m": 100, "5m": 100, "20m": 100})
+        self.assertAlmostEqual(series.normalized_power(power), 100.0)
+        spiky = [100.0] * 600 + [400.0] * 60 + [100.0] * 600
+        p = series.peaks(spiky)
+        self.assertEqual(p["5s"], 400.0)
+        self.assertEqual(p["1m"], 400.0)
+        self.assertAlmostEqual(p["5m"], (60 * 400 + 240 * 100) / 300)
+        self.assertGreater(series.normalized_power(spiky), sum(spiky) / len(spiky))
+        self.assertEqual(series.peaks([100.0, None] * 10), {})   # no full window
+
+    def test_decoupling_and_drift(self):
+        n = 3600
+        t = [float(i) for i in range(n)]
+        steady_hr = [140.0] * n
+        self.assertAlmostEqual(series.decoupling([200.0] * n, steady_hr), 0.0)
+        self.assertAlmostEqual(series.hr_drift(t, steady_hr), 0.0)
+        rising = [130.0 + i / 360 for i in range(n)]       # +10 bpm per hour
+        self.assertAlmostEqual(series.hr_drift(t, rising), 10.0, places=3)
+        self.assertGreater(series.decoupling([200.0] * n, rising), 0)
+        self.assertIsNone(series.decoupling([200.0] * 100, [140.0] * 100))
+
+
+class TimeseriesToolTests(unittest.TestCase):
+    def call(self, data, **args):
+        opener = FakeOpener(data=data)
+        result = rpc(make_client(opener), "tools/call",
+                     {"name": "get_activity_timeseries", "arguments": {"activity_id": "7", **args}})
+        return opener, result["result"]
+
+    def test_irregular_run(self):
+        times = [float(t) for t in range(0, 3600, 3)]                 # one sample every 3 s
+        raw = make_details(times, hr=[150.0] * len(times), speed=[3.0] * len(times))
+        opener, result = self.call(raw, metrics="hr,pace,power,cadence", max_points=100)
+        self.assertNotIn("isError", result)
+        url = opener.requests[-1].full_url
+        self.assertIn("/activity-service/activity/7/details?", url)
+        self.assertIn("maxPolylineSize=0", url)
+        out = json.loads(result["content"][0]["text"])
+        self.assertEqual(out["columns"], ["t_s", "hr", "pace_s_per_km", "cadence"])
+        self.assertEqual(out["unavailable"], ["power"])
+        self.assertEqual(out["step_s"], 60)
+        self.assertEqual(len(out["rows"]), 60)
+        self.assertEqual(out["rows"][1], [60, 150, 333, 160])
+        summary = out["summary"]
+        self.assertEqual(summary["avg"]["pace_s_per_km"], 333)
+        self.assertEqual(summary["best_pace_s_per_km"]["20m"], 333)
+        self.assertEqual(summary["decoupling_basis"], "speed:hr")
+        self.assertAlmostEqual(summary["decoupling_pct"], 0.0)
+
+    def test_window_and_size(self):
+        n = 5 * 3600
+        times = [float(t) for t in range(n)]
+        raw = make_details(times, hr=[140.0] * n, speed=[8.0] * n, power=[200.0] * n)
+        _, result = self.call(raw, metrics="hr,power,pace,speed,cadence,elev,dist", max_points=2000)
+        self.assertNotIn("isError", result)
+        self.assertLess(len(result["content"][0]["text"]), 200_000)
+        self.assertNotIn("truncated", result["content"][0]["text"])
+        _, result = self.call(raw, start_s=600, end_s=660, metrics="power")
+        out = json.loads(result["content"][0]["text"])
+        self.assertEqual(out["step_s"], 1)
+        self.assertEqual(out["rows"][0], [600, 200])
+        self.assertEqual(len(out["rows"]), 60)
+
+    def test_bad_input(self):
+        for args in [{"metrics": "hr;power"}, {"metrics": "heart"}, {"start_s": 10, "end_s": 5},
+                     {"max_points": 5}, {"activity_id": "7/../x"}]:
+            _, result = self.call({}, **args)
+            self.assertTrue(result.get("isError"), args)
+        _, result = self.call({"unexpected": True})
+        self.assertTrue(result.get("isError"))
+        self.assertIn("no time series", result["content"][0]["text"])
+        _, result = self.call(make_details([0.0, 1.0], hr=[1, 2]), start_s=100)
+        self.assertIn("No samples", result["content"][0]["text"])
 
 
 class RegistryTests(unittest.TestCase):
